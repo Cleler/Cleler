@@ -96,6 +96,19 @@ overflow in the narrow 272 px cards, and at the first animation frame. Validate 
 - Project cards here use `svgkit.project(name, desc, lang, motif)` with a single language (`PROJECTS` in `build.py`).
   Only `devcontainer-features` is shown in the README for now; the other cards are still generated.
 - The organisation card links to github.com/BUT-Lcoussy; its logo is the org avatar, downloaded and inlined.
-- Data from the API: login, location, latest pushed repo, streak and contribution calendar (GraphQL, needs a token),
-  languages (`LANG_EXCLUDE`, `REPO_EXCLUDE` for imported code that is not mine).
+- Data from the API: login, location, latest pushed repo, streaks, contribution calendar and breakdown
+  (GraphQL, needs a token).
+- **Activity** is three cards (`activity`, `ghstats`, `langs_card` in `build.py`). Every element plays an entrance
+  animation then replays it every `RELOAD` seconds (`again()` / `regrow()`); keep one keyframe set per card
+  (`reload_css(...)`), and remember an element with an animation *list* has one delay per animation.
+  The contribution calendar is a brick breaker (`brick_breaker`): days with contributions are bricks, the ball
+  physics is simulated in Python and written as keyframes at each bounce; the paddle may carry the ball under a
+  brick that cannot be reached with a steep shot, so every game clears the wall. The three activity cards do not
+  use the 14 s `RELOAD` clock: they replay their entrance when the bricks come back. `game_clock(data)` gives the
+  game's loop length and that moment, and every card uses it (`again`/`regrow` with `period`, `start` and the
+  `againG`/`reupG` keyframes). When the game is replaced (twcg), feed its loop length and reload moment there.
+- **Languages** = the lines I added, file by file, over every public repo I committed to (mine, my orgs',
+  open source), all years, merge commits excluded, generated files included (`contributed_langs`). Language comes
+  from the file extension (`EXT_LANG`). Per-commit counts are cached in `assets/lang-cache.json` (commit ids and
+  numbers only); bump `LANG_RULES_VERSION` when the counting rules change so the cache is rebuilt.
 - The workflow runs daily (06:00 UTC) and on pushes touching `scripts/build.py` or the workflow.
