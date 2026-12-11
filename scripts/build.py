@@ -9,7 +9,9 @@ back to an empty calendar. The drawing code lives in svgkit.py.
 """
 from __future__ import annotations
 
+import json
 import math
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from html import escape
 from pathlib import Path
@@ -630,10 +632,97 @@ def org_card(repo_count: int | None, avatar: str | None):
 
 
 # ------------------------------------------------------------------ data + activity
+# ------------------------------------------------------------------ languages from the lines I wrote
+# Every public repo I committed to (mine, my organisations', open source), every commit of mine on its default
+# branch, every file of those commits: the lines added count for the language of the file (by extension;
+# files that are not code, like .md or .json, have no language). Generated files count like the others. Per-commit results are cached (commits never change), so the daily
+# workflow only looks at new commits.
+LANG_CACHE = OUT / "lang-cache.json"
+EXT_LANG = {
+    ".py": "Python", ".js": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript", ".jsx": "JavaScript",
+    ".ts": "TypeScript", ".tsx": "TypeScript", ".go": "Go", ".sh": "Shell", ".bash": "Shell", ".zsh": "Shell",
+    ".c": "C", ".h": "C", ".cpp": "C++", ".cc": "C++", ".cxx": "C++", ".hpp": "C++", ".hh": "C++",
+    ".java": "Java", ".kt": "Kotlin", ".php": "PHP", ".rb": "Ruby", ".rs": "Rust", ".lua": "Lua",
+    ".html": "HTML", ".htm": "HTML", ".css": "CSS", ".scss": "SCSS", ".sql": "SQL", ".svelte": "Svelte",
+    ".vue": "Vue", ".ps1": "PowerShell", ".graphql": "GraphQL", ".gql": "GraphQL", ".ipynb": "Jupyter Notebook",
+}
+LANG_RULES_VERSION = 3   # bump when the rules above change: the cache is then rebuilt
+
+
+def lang_of(path: str) -> str | None:
+    name = path.lower().rsplit("/", 1)[-1]   # every line counts, generated files included
+    if name.startswith("dockerfile"):
+        return "Dockerfile"
+    return EXT_LANG.get("." + name.rsplit(".", 1)[-1]) if "." in name else None
+
+
+def contributed_langs(login: str) -> list[tuple[str, int]]:
+    if not k.token():
+        return []
+    gq = lambda q: k.gh("https://api.github.com/graphql", {"query": q})["data"]
+    me = gq(f'query{{user(login:"{login}"){{id contributionsCollection{{contributionYears}}}}}}')["user"]
+    repos = {}
+    for y in me["contributionsCollection"]["contributionYears"]:
+        d = gq(f'query{{user(login:"{login}"){{contributionsCollection(from:"{y}-01-01T00:00:00Z",to:"{y}-12-31T23:59:59Z")'
+               f'{{commitContributionsByRepository(maxRepositories:100){{repository{{nameWithOwner isPrivate}}}}}}}}}}')
+        for e in d["user"]["contributionsCollection"]["commitContributionsByRepository"]:
+            r = e["repository"]
+            if not r["isPrivate"]:      # public only: same result locally and in GitHub Actions
+                repos[r["nameWithOwner"]] = True
+    shas = {}                            # sha -> repo (mirrors share their commits: counted once)
+    for full in repos:
+        owner, name = full.split("/")
+        cursor = None
+        while True:
+            after = f',after:"{cursor}"' if cursor else ""
+            d = gq(f'query{{repository(owner:"{owner}",name:"{name}"){{defaultBranchRef{{target{{... on Commit{{'
+                   f'history(first:100,author:{{id:"{me["id"]}"}}{after}){{pageInfo{{hasNextPage endCursor}}'
+                   f'nodes{{oid parents{{totalCount}}}}}}}}}}}}}}}}')
+            ref = (d.get("repository") or {}).get("defaultBranchRef")
+            if not ref:
+                break
+            h = ref["target"]["history"]
+            for c in h["nodes"]:
+                if c["parents"]["totalCount"] <= 1:     # merge commits would count the same lines twice
+                    shas.setdefault(c["oid"], full)
+            if not h["pageInfo"]["hasNextPage"]:
+                break
+            cursor = h["pageInfo"]["endCursor"]
+    try:
+        saved = json.loads(LANG_CACHE.read_text())
+        cache = saved["commits"] if saved.get("version") == LANG_RULES_VERSION else {}
+    except (OSError, ValueError, KeyError, AttributeError):
+        cache = {}
+
+    def per_commit(item):
+        sha, full = item
+        files = k.gh(f"https://api.github.com/repos/{full}/commits/{sha}").get("files", [])
+        out = {}
+        for f in files:
+            lang = lang_of(f["filename"])
+            if lang and f.get("additions"):
+                out[lang] = out.get(lang, 0) + f["additions"]
+        return sha, out
+
+    todo = [(sha, full) for sha, full in shas.items() if sha not in cache]
+    with ThreadPoolExecutor(8) as pool:
+        for sha, langs in pool.map(per_commit, todo):
+            cache[sha] = langs
+    cache = {sha: cache[sha] for sha in sorted(shas) if sha in cache}
+    LANG_CACHE.write_text(json.dumps({"version": LANG_RULES_VERSION, "commits": cache}, separators=(",", ":"), sort_keys=True))
+    totals = {}
+    for langs in cache.values():  # (cache keys are commit ids only: no repo names, no code)
+        for lang, n in langs.items():
+            totals[lang] = totals.get(lang, 0) + n
+    print(f"languages: {len(repos)} public repos, {len(shas)} commits ({len(todo)} fetched, rest cached)")
+    return sorted(totals.items(), key=lambda kv: -kv[1])
+
+
 def fetch() -> dict:
     out = {"repos": 0, "stars": 0, "followers": 0, "contribs": None, "weeks": None, "langs": [],
            "org_repos": None, "org_avatar": None, "login": USER, "location": None,
-           "latest": None, "pushed": None, "streak": None}
+           "latest": None, "pushed": None, "streak": None, "longest": None, "months": None,
+           "commits": None, "prs": None, "issues": None, "reviews": None, "contributed": None}
     try:
         user = k.gh(f"https://api.github.com/users/{USER}")
         repos = k.gh(f"https://api.github.com/users/{USER}/repos?per_page=100&type=owner")
@@ -657,11 +746,17 @@ def fetch() -> dict:
     except Exception as e:
         print(f"warn: org repos unavailable ({e})")
     if k.token():
-        q = """query($u:String!){user(login:$u){contributionsCollection{contributionCalendar{
-               totalContributions weeks{contributionDays{contributionLevel contributionCount date}}}}}}"""
+        q = """query($u:String!){user(login:$u){contributionsCollection{
+               totalCommitContributions totalPullRequestContributions totalIssueContributions
+               totalPullRequestReviewContributions totalRepositoriesWithContributedCommits
+               contributionCalendar{totalContributions weeks{contributionDays{contributionLevel contributionCount date}}}}}}"""
         try:
-            cal = k.gh("https://api.github.com/graphql", {"query": q, "variables": {"u": USER}})
-            cal = cal["data"]["user"]["contributionsCollection"]["contributionCalendar"]
+            cc = k.gh("https://api.github.com/graphql", {"query": q, "variables": {"u": USER}})
+            cc = cc["data"]["user"]["contributionsCollection"]
+            out.update(commits=cc["totalCommitContributions"], prs=cc["totalPullRequestContributions"],
+                       issues=cc["totalIssueContributions"], reviews=cc["totalPullRequestReviewContributions"],
+                       contributed=cc["totalRepositoriesWithContributedCommits"])
+            cal = cc["contributionCalendar"]
             lv = {"NONE": 0, "FIRST_QUARTILE": 1, "SECOND_QUARTILE": 2, "THIRD_QUARTILE": 3, "FOURTH_QUARTILE": 4}
             out["contribs"] = cal["totalContributions"]
             out["weeks"] = [[lv[d["contributionLevel"]] for d in w["contributionDays"]] for w in cal["weeks"]]
@@ -674,49 +769,396 @@ def fetch() -> dict:
                     break
                 streak += 1
             out["streak"] = streak
+            # longest streak over the year, and contributions per calendar month (last 12 months)
+            run = best = 0
+            months: dict[str, int] = {}
+            for d in (dd for w in cal["weeks"] for dd in w["contributionDays"]):
+                run = run + 1 if d["contributionCount"] else 0
+                best = max(best, run)
+                months[d["date"][:7]] = months.get(d["date"][:7], 0) + d["contributionCount"]
+            out["longest"] = best
+            out["months"] = sorted(months.items())[-12:]
         except Exception as e:
             print(f"warn: graphql unavailable ({e})")
+        try:
+            langs = contributed_langs(user["login"])
+            if langs:
+                out["langs"] = langs
+        except Exception as e:
+            print(f"warn: contributed languages unavailable, falling back to repo sizes ({e})")
     return out
 
 
+# ------------------------------------------------------------------ activity blocks
+# Three cards: stats + contribution grid (with a brick breaker), github stats, languages.
+# Every element plays an entrance animation, then replays it every RELOAD seconds, a little
+# staggered from one element to the next (the "reload" effect).
+RELOAD = 14.0
+EASE_IN, EASE_RE = "cubic-bezier(.2,.7,.2,1)", "cubic-bezier(.4,0,.2,1)"
+_RELOAD_KF = dict(
+    rise=k.kf("rise", [(0, "opacity:0;transform:translateY(8px)"), (100, "opacity:1;transform:translateY(0)")]),
+    again=k.kf("again", [(0, "opacity:1;transform:translateY(0)"), (2, "opacity:0;transform:translateY(8px)"),
+                     (6, "opacity:1;transform:translateY(0)"), (100, "opacity:1;transform:translateY(0)")]),
+    upY=k.kf("upY", [(0, "transform:scaleY(0)"), (100, "transform:scaleY(1)")]),
+    reupY=k.kf("reupY", [(0, "transform:scaleY(1)"), (3, "transform:scaleY(0)"), (9, "transform:scaleY(1)"), (100, "transform:scaleY(1)")]),
+    upX=k.kf("upX", [(0, "transform:scaleX(0)"), (100, "transform:scaleX(1)")]),
+    reupX=k.kf("reupX", [(0, "transform:scaleX(1)"), (3, "transform:scaleX(0)"), (9, "transform:scaleX(1)"), (100, "transform:scaleX(1)")]),
+)
+
+
+def reload_css(*names: str) -> str:
+    return "".join(_RELOAD_KF[n] for n in names)
+
+
+def again(d: float, period: float = RELOAD, start: float = 4.0, name: str = "again") -> str:
+    """Fade-and-rise in at d seconds, then again every `period` seconds from `start` + d."""
+    return (f'style="animation:rise .8s {EASE_IN} {d:.2f}s backwards,'
+            f'{name} {period}s {EASE_RE} {d + start:.2f}s infinite"')
+
+
+def again_kf(name: str, period: float) -> str:
+    """Same dip as `again` (out in .28s, back in .84s), for any period."""
+    a, b = .28 / period * 100, .84 / period * 100
+    return k.kf(name, [(0, "opacity:1;transform:translateY(0)"), (a, "opacity:0;transform:translateY(8px)"),
+                       (b, "opacity:1;transform:translateY(0)"), (100, "opacity:1;transform:translateY(0)")])
+
+
+_again = again   # the cards shadow `again` with a local version on the game clock
+
+
+def regrow(d: float, axis: str, origin: str, period: float = RELOAD, start: float = 4.0, name: str = "") -> str:
+    """Grow from 0 along an axis at d seconds, then shrink and regrow every `period` seconds from `start` + d."""
+    name = name or "reup" + axis
+    return (f'style="transform-box:fill-box;transform-origin:{origin};'
+            f'animation:up{axis} .9s {EASE_IN} {d:.2f}s backwards,{name} {period}s {EASE_RE} {d + start:.2f}s infinite"')
+
+
+def regrow_kf(name: str, axis: str, period: float) -> str:
+    """Same shrink/regrow as reupX/reupY (down in .42s, back by 1.26s), for any period."""
+    a, b = .42 / period * 100, 1.26 / period * 100
+    return k.kf(name, [(0, f"transform:scale{axis}(1)"), (a, f"transform:scale{axis}(0)"),
+                       (b, f"transform:scale{axis}(1)"), (100, f"transform:scale{axis}(1)")])
+
+
+_GAME_CLOCK: dict = {}
+
+
+def game_clock(data) -> tuple[float, float]:
+    """(loop length, moment the bricks come back) of the contribution-graph game. All three activity cards
+    replay their entrance at that moment, so the whole activity section reloads together with the graph."""
+    key = json.dumps(data["weeks"])
+    if key not in _GAME_CLOCK:
+        weeks = data["weeks"] or [[0] * 7 for _ in range(53)]
+        grid_w = len(weeks) * 14 - 3
+        gx, gy = (W - grid_w) / 2, 118
+        _, _, period, back = brick_breaker(k.THEMES["light"], k.LEVELS["light"], weeks, gx, gy, 11, 3, gy + 7 * 14 + 10)
+        _GAME_CLOCK[key] = (period, back)
+    return _GAME_CLOCK[key]
+
+
+def fmt_int(n) -> str:
+    return f"{n:,}" if isinstance(n, int) else str(n)
+
+
+def brick_breaker(t, lv, weeks, gx, gy, cell, gap, floor_y, seed=7):
+    """The contribution calendar as bricks: the days with contributions are bricks, a ball breaks them,
+    a paddle under the grid sends it back towards one of the bricks left. When the wall is down,
+    the bricks come back column by column and the game starts again."""
+    import random
+    rnd = random.Random(seed)
+    step = cell + gap
+    bricks = [(wi, di, lv[lev]) for wi, days in enumerate(weeks) for di, lev in enumerate(days) if lev > 0]
+    rect = lambda b: (gx + b[0] * step, gy + b[1] * step, gx + b[0] * step + cell, gy + b[1] * step + cell)
+    left, right, top = gx - 4, gx + len(weeks) * step - gap + 4, gy - 10
+    r, speed, pw = 2.8, 190.0, 34
+    paddle_y = floor_y
+    alive = set(range(len(bricks)))
+    hit_at, x, y = {}, (left + right) / 2, paddle_y - r - 1
+    launch, t_, dt = .8, 0.0, 1 / 240
+    ball = [(0.0, x, y)]
+    pad = [(0.0, x)]
+
+    def aim(x, y):
+        if not alive:
+            return 0.0, -speed
+        # the bricks reachable with the steepest shots first, a bit of randomness among the best ones
+        def slope(i):
+            bx0, by0, bx1, by1 = rect(bricks[i])
+            return abs((bx0 + bx1) / 2 - x) / max(1.0, y - (by0 + by1) / 2)
+        best = sorted(alive, key=slope)[:3]
+        tx0, ty0, tx1, ty1 = rect(bricks[rnd.choice(best)])
+        ax, ay = (tx0 + tx1) / 2 - x, (ty0 + ty1) / 2 - y
+        n = math.hypot(ax, ay) or 1
+        vx, vy = ax / n * speed, ay / n * speed
+        if vy > -speed * .45:                          # never too flat
+            vy = -speed * .45
+            vx = math.copysign(math.sqrt(speed ** 2 - vy ** 2), vx or 1)
+        return vx, vy
+
+    t_ = launch
+    ball.append((t_, x, y))
+    pad.append((launch, x))          # the paddle waits under the ball until it is served
+    vx, vy = aim(x, y)
+    px, last_pad = x, launch
+    limit = 48.0
+    while alive and t_ < limit:
+        nx, ny = x + vx * dt, y + vy * dt
+        bounced = False
+        if nx < left + r or nx > right - r:
+            vx, bounced = -vx, True
+        if ny < top + r:
+            vy, bounced = -vy, True
+        for i in list(alive):
+            x0, y0, x1, y1 = rect(bricks[i])
+            if x0 - r <= nx <= x1 + r and y0 - r <= ny <= y1 + r:
+                alive.discard(i)
+                hit_at[i] = t_
+                if x0 - r <= x <= x1 + r:              # came from above/below
+                    vy = -vy
+                else:
+                    vx = -vx
+                bounced = True
+                break
+        if ny > paddle_y - r and vy > 0:               # paddle: send it towards a brick still standing
+            y = paddle_y - r
+            pad.append((t_, x))
+            target = min(alive, key=lambda i: abs((rect(bricks[i])[0] + rect(bricks[i])[2]) / 2 - x)
+                         / max(1.0, y - (rect(bricks[i])[1] + rect(bricks[i])[3]) / 2)) if alive else None
+            if target is not None:
+                bx0, by0, bx1, by1 = rect(bricks[target])
+                if abs((bx0 + bx1) / 2 - x) / max(1.0, y - (by0 + by1) / 2) > 1.2:
+                    # too low or too far aside for a clean shot: the paddle keeps the ball and carries it under
+                    # the brick, then serves it almost straight up
+                    goal = min(max((bx0 + bx1) / 2 + rnd.uniform(-3, 3), left + pw / 2), right - pw / 2)
+                    ball.append((t_, x, y))
+                    t_ += .15 + abs(goal - x) / 260
+                    x = goal
+                    ball.append((t_, x, y))
+                    pad.append((t_, x))
+            vx, vy = aim(x, y)
+            bounced = True
+            last_pad = t_
+        if bounced:
+            ball.append((t_, x, y))
+        else:
+            x, y = nx, ny
+        if bounced:
+            x, y = x + vx * dt, y + vy * dt
+        t_ += dt
+        # the paddle drifts to where the ball will come down
+        if vy > 0 and t_ - pad[-1][0] > .25:
+            land = x + vx * (paddle_y - y) / vy
+            land = min(max(land, left + pw / 2), right - pw / 2)
+            pad.append((t_, land if abs(land - pad[-1][1]) < speed * (t_ - pad[-1][0]) * 1.5 else pad[-1][1]))
+    end_game = t_
+    ball.append((end_game, x, y))
+    print(f"brick breaker: {len(hit_at)}/{len(bricks)} bricks in {end_game:.1f}s")
+    # reload: the ball fades, bricks come back column by column, paddle back to the middle
+    cols = len(weeks)
+    reload_start, per_col = end_game + .5, .035
+    total = round(reload_start + cols * per_col + 1.2, 3)
+    home = ((left + right) / 2, paddle_y - r - 1)
+    btrack = Track(total, lambda x, y, o: f"opacity:{o};transform:translate({x:.1f}px,{y:.1f}px)")
+    for tt, bx, by in ball:
+        btrack.at(tt, bx, by, 1)
+    btrack.at(end_game + .3, x, y, 0).hold(total - .6, *home, 0).at(total - .3, *home, 1).at(total, *home, 1)
+    ptrack = Track(total, lambda x: f"transform:translateX({x - pw / 2:.1f}px)")
+    for tt, xx in pad:
+        ptrack.at(tt, min(max(xx, left + pw / 2), right - pw / 2))
+    ptrack.at(end_game + .4, pad[-1][1]).at(total - .5, home[0]).at(total, home[0])
+    css = [btrack.css("bb"), ptrack.css("bp")]
+    body = []
+    for i, (wi, di, color) in enumerate(bricks):
+        x0, y0, _, _ = rect(bricks[i])
+        tr = Track(total, lambda o, sc: f"opacity:{o};transform:scale({sc})")
+        tr.at(0, 1, 1)
+        if i in hit_at:
+            h = hit_at[i]
+            tr.at(h, 1, 1).at(h + .06, 1, 1.35).at(h + .2, 0, .2)
+            back = reload_start + wi * per_col
+            tr.hold(back, 0, .2).at(back + .25, 1, 1.15).at(back + .4, 1, 1)
+        tr.frames[round(total, 3)] = tr.fmt(1, 1)
+        css.append(tr.css(f"k{i}"))
+        body.append(f'<rect class="k{i}" x="{x0:.1f}" y="{y0}" width="{cell}" height="{cell}" rx="2.5" fill="{color}" '
+                    f'style="transform-box:fill-box;transform-origin:center"/>')
+    body.append(f'<rect class="bp" x="0" y="{paddle_y}" width="{pw}" height="4" rx="2" fill="{t["ac"]}"/>')
+    body.append(f'<circle class="bb" r="{r}" fill="{t["fg"]}"/>')
+    return "".join(css), "".join(body), total, reload_start
+
+
 def activity(data):
+    """Five big numbers, then the contribution calendar played as a brick breaker."""
     weeks = data["weeks"] or [[0] * 7 for _ in range(53)]
-    stats = [(data["contribs"] if data["contribs"] is not None else "—", "contributions / year"),
-             (data["repos"], "repositories"), (data["stars"], "stars"), (data["followers"], "followers")]
+    na = lambda v: "—" if v is None else v
+    stats = [(fmt_int(na(data["contribs"])), "contributions"), (data["repos"], "public repos"),
+             (data["stars"], "stars"), (data["followers"], "followers"),
+             (f'{data["longest"]}d' if data["longest"] is not None else "—", "longest streak")]
     cell, gap = 11, 3
-    gx, gy = 36, 104
     grid_w = len(weeks) * (cell + gap) - gap
-    H = gy + 7 * (cell + gap) + 30
+    gx, gy, sep = (W - grid_w) / 2, 118, 100
+    floor_y = gy + 7 * (cell + gap) + 10
+    H = floor_y + 40
 
     def build(t, mode):
         lv = k.LEVELS[mode]
-        css = k.kf("scan", [(0, "transform:translateX(-30px);opacity:0"), (4, "opacity:.9"),
-                            (60, f"transform:translateX({grid_w + 10}px);opacity:.9"),
-                            (64, f"transform:translateX({grid_w + 10}px);opacity:0"),
-                            (100, f"transform:translateX({grid_w + 10}px);opacity:0")])
-        css += ".scan{animation:scan 9s linear infinite}"
-        body = [k.card(W, H)]
+        # the card reloads when the contribution graph does (when the bricks come back), not on its own clock
+        gcss, game, period, back = brick_breaker(t, lv, weeks, gx, gy, cell, gap, floor_y)
+        assert (period, back) == game_clock(data), "the three activity cards must share the game clock"
+        sync = lambda d: _again(d, period=period, start=back, name="againG")
+        css, body = reload_css("rise") + again_kf("againG", period), [k.card(W, H)]
         col = (W - 72) / len(stats)
         for i, (v, label) in enumerate(stats):
             x = 36 + i * col
-            body.append(f'<text x="{x}" y="54" class="fg" font-size="26" font-weight="700">{v}</text>'
-                        f'<text x="{x}" y="76" class="mu" font-size="12">{label}</text>')
-        for wi, days in enumerate(weeks):
-            for di, level in enumerate(days):
-                body.append(f'<rect x="{gx + wi * (cell + gap)}" y="{gy + di * (cell + gap)}" width="{cell}" '
-                            f'height="{cell}" rx="2.5" fill="{lv[level]}"/>')
-        body.append(f'<defs><linearGradient id="sg" x1="0" x2="1"><stop offset="0" stop-color="{t["ac"]}" stop-opacity="0"/>'
-                    f'<stop offset="1" stop-color="{t["ac"]}" stop-opacity=".45"/></linearGradient></defs>'
-                    f'<g transform="translate({gx},{gy - 4})"><rect class="scan" width="30" '
-                    f'height="{7 * (cell + gap) + 5}" rx="3" fill="url(#sg)"/></g>')
+            body.append(f'<g {sync(.1 + i * .06)}><text x="{x:.1f}" y="58" class="fg" font-size="26" font-weight="700">'
+                        f'{escape(str(v))}</text><text x="{x:.1f}" y="78" class="mu" font-size="11.5">{label}</text></g>')
+        body.append(f'<path d="M36 {sep}.5H{W - 36}" stroke="{t["border"]}" {sync(.4)}/>')
+        for wi, days in enumerate(weeks):           # empty days, under the bricks
+            for di in range(len(days)):
+                body.append(f'<rect x="{gx + wi * (cell + gap):.1f}" y="{gy + di * (cell + gap)}" width="{cell}" '
+                            f'height="{cell}" rx="2.5" fill="{lv[0]}"/>')
+        css += gcss
+        body.append(game)
         ly = H - 14
-        body.append(f'<text x="{gx}" y="{ly}" class="mu" font-size="10.5">last 12 months · updated {date.today():%Y-%m-%d}</text>')
-        lx = gx + grid_w - 5 * 14 - 36
+        body.append(f'<g {sync(.6)}><text x="36" y="{ly}" class="mu" font-size="10.5">last 12 months · updated '
+                    f'{date.today():%Y-%m-%d}</text>')
+        lx = W - 36 - 30 - 5 * 14
         body.append(f'<text x="{lx - 8}" y="{ly}" class="mu" font-size="10.5" text-anchor="end">less</text>')
         body += [f'<rect x="{lx + i * 14}" y="{ly - 9}" width="{cell}" height="{cell}" rx="2.5" fill="{c}"/>'
                  for i, c in enumerate(lv)]
-        body.append(f'<text x="{lx + 5 * 14 + 4}" y="{ly}" class="mu" font-size="10.5">more</text>')
-        return k.svg(W, H, t, css, "".join(body), "github activity")
+        body.append(f'<text x="{lx + 5 * 14 + 4}" y="{ly}" class="mu" font-size="10.5">more</text></g>')
+        return k.svg(W, H, t, css, "".join(body), "github activity: " + ", ".join(f"{v} {l}" for v, l in stats))
+    return build
+
+
+def rank(data) -> tuple[str, float]:
+    """Grade + percentile, same formula as github-readme-stats' calculateRank (MIT, anuraghazra)."""
+    expo = lambda x: 1 - 2 ** -x
+    lognorm = lambda x: x / (1 + x)
+    parts = [(2, expo((data["commits"] or 0) / 250)), (3, expo((data["prs"] or 0) / 50)),
+             (1, expo((data["issues"] or 0) / 25)), (1, expo((data["reviews"] or 0) / 2)),
+             (4, lognorm((data["stars"] or 0) / 50)), (1, lognorm((data["followers"] or 0) / 10))]
+    pct = (1 - sum(w * v for w, v in parts) / sum(w for w, _ in parts)) * 100
+    for limit, grade in zip([1, 12.5, 25, 37.5, 50, 62.5, 75, 87.5, 100], ["S", "A+", "A", "A-", "B+", "B", "B-", "C+", "C"]):
+        if pct <= limit:
+            return grade, pct
+    return "C", pct
+
+
+ICONS_STATS = {
+    "commits": '<circle r="3"/><path d="M-7 0h4M3 0h4"/>',
+    "prs": '<circle cx="-3" cy="-4.5" r="1.7"/><circle cx="-3" cy="4.5" r="1.7"/><circle cx="3.5" cy="4.5" r="1.7"/>'
+           '<path d="M-3 -2.8V2.8M3.5 2.8V-1.5Q3.5 -4.5 .5 -4.5H-.8"/>',
+    "issues": '<circle r="5.6"/><circle r="1" fill="currentColor"/>',
+    "reviews": '<path d="M-6.5 0Q0 -5.5 6.5 0Q0 5.5 -6.5 0Z"/><circle r="1.9"/>',
+    "contributed": '<rect x="-4.6" y="-5.8" width="9.2" height="11.6" rx="1.4"/><path d="M-2.4 2.8h4.8"/>',
+}
+
+
+def ghstats(data):
+    """github stats list | rank ring | contributions by month, all with the reload effect."""
+    H = 216
+    rows = [("commits", "commits", data["commits"]), ("prs", "pull requests", data["prs"]),
+            ("issues", "issues", data["issues"]), ("reviews", "code reviews", data["reviews"]),
+            ("contributed", "contributed to", data["contributed"])]
+    grade, pct = rank(data)
+    months = data["months"] or []
+    letters = "jfmamjjasond"
+
+    def build(t, mode):
+        lv = k.LEVELS[mode]
+        period, back = game_clock(data)
+        again = lambda d: _again(d, period=period, start=back, name="againG")
+        css, body = reload_css("rise", "upY") + again_kf("againG", period) + regrow_kf("reupG", "Y", period), [k.card(W, H)]
+        body += [f'<g {again(.1)}><text x="36" y="44" class="fg" font-size="13" font-weight="700">github stats</text>'
+                 '<text x="300" y="44" class="mu" font-size="11" text-anchor="end">past year</text></g>']
+        for i, (ic, label, v) in enumerate(rows):
+            y = 80 + i * 26
+            body.append(f'<g {again(.2 + i * .08)}><g transform="translate(43,{y - 4})" fill="none" stroke="{t["mu"]}" '
+                        f'stroke-width="1.3" stroke-linecap="round" color="{t["mu"]}">{ICONS_STATS[ic]}</g>'
+                        f'<text x="60" y="{y}" class="mu" font-size="12">{label}</text>'
+                        f'<text x="300" y="{y}" class="fg" font-size="12" font-weight="700" text-anchor="end">'
+                        f'{fmt_int(v) if v is not None else "—"}</text></g>')
+        body += [f'<path d="M324 30V188M488 30V188" stroke="{t["border"]}" {again(.3)}/>']
+        # rank ring: fills up to the level reached, empties and refills with the others
+        cx, cy, r = 406, 122, 38
+        circ = 2 * math.pi * r
+        off = circ - circ * max(0.0, min(1.0, (100 - pct) / 100))
+        css += (k.kf("fill", [(0, f"stroke-dashoffset:{circ:.1f}"), (100, f"stroke-dashoffset:{off:.1f}")])
+                + k.kf("refill", [(0, f"stroke-dashoffset:{off:.1f}"), (.42 / period * 100, f"stroke-dashoffset:{circ:.1f}"),
+                                  (1.68 / period * 100, f"stroke-dashoffset:{off:.1f}"), (100, f"stroke-dashoffset:{off:.1f}")]))
+        body += [f'<text x="{cx}" y="44" class="fg" font-size="13" font-weight="700" text-anchor="middle" {again(.2)}>rank</text>',
+                 f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="none" stroke="{t["off"]}" stroke-width="7"/>',
+                 f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="none" stroke="{t["ac"]}" stroke-width="7" '
+                 f'stroke-linecap="round" stroke-dasharray="{circ:.1f}" stroke-dashoffset="{off:.1f}" '
+                 f'transform="rotate(-90 {cx} {cy})" style="animation:fill 1.4s cubic-bezier(.6,0,.2,1) .4s backwards,'
+                 f'refill {period}s {EASE_RE} {back + .4:.2f}s infinite"/>',
+                 f'<g {again(.9)}><text x="{cx}" y="{cy + 9}" class="fg" font-size="26" font-weight="700" text-anchor="middle">{grade}</text>'
+                 f'<text x="{cx}" y="{cy + r + 24}" class="mu" font-size="10.5" text-anchor="middle">top {pct:.0f}%</text></g>']
+        # contributions by month
+        x0, x1, base, top = 512, 804, 172, 86
+        body.append(f'<text x="{x0}" y="44" class="fg" font-size="13" font-weight="700" {again(.3)}>contributions by month</text>')
+        slot = (x1 - x0) / 12
+        biggest = max([v for _, v in months] or [1]) or 1
+        for i in range(12):
+            ym, v = months[i] if i < len(months) else ("", 0)
+            cxb = x0 + slot * (i + .5)
+            h = 2 if v == 0 else max(4, (base - top) * v / biggest)
+            color = t["off"] if v == 0 else lv[1 + min(3, int(v / biggest * 3.999))]
+            body.append(f'<rect x="{cxb - 7.5:.1f}" y="{base - h:.1f}" width="15" height="{h:.1f}" rx="2.5" fill="{color}" '
+                        f'{regrow(.4 + i * .05, "Y", "bottom", period, back, "reupG")}/>')
+            month = int(ym[5:7]) - 1 if ym else i
+            body.append(f'<text x="{cxb:.1f}" y="{base + 18}" class="mu" font-size="10.5" text-anchor="middle" '
+                        f'{again(.5 + i * .03)}>{letters[month]}</text>')
+            if v == biggest and v:
+                body.append(f'<text x="{cxb:.1f}" y="{base - h - 7:.1f}" class="mu" font-size="10.5" text-anchor="middle" '
+                            f'{again(1.1)}>{v}</text>')
+        return k.svg(W, H, t, css, "".join(body),
+                     f"github stats: {', '.join(f'{v} {l}' for _, l, v in rows)}; rank {grade}")
+    return build
+
+
+LANG_SHADES = {  # one hue, darkest = most used
+    "light": ["#c2410c", "#e8590c", "#f4823f", "#f9a874", "#fbc59c", "#fcd9be"],
+    "dark": ["#ff8a4c", "#e8692c", "#c2551f", "#9a4318", "#7a3614", "#5e2a10"],
+}
+
+
+def langs_card(data):
+    """Segmented bar (one hue) + legend: the languages of the lines I wrote."""
+    items = data["langs"]
+    top, rest = items[:5], sum(n for _, n in items[5:])
+    if rest:
+        top = top + [("other", rest)]
+    total = sum(n for _, n in top) or 1
+    H, bx, bw, by, gap = 112, 36, W - 72, 40, 6
+
+    def build(t, mode):
+        shades = LANG_SHADES[mode]
+        period, back = game_clock(data)
+        again = lambda d: _again(d, period=period, start=back, name="againG")
+        css, body = reload_css("rise", "upX") + again_kf("againG", period) + regrow_kf("reupG", "X", period), [k.card(W, H)]
+        x = float(bx)
+        usable = bw - gap * (len(top) - 1)
+        for i, (lang, n) in enumerate(top):
+            w = usable * n / total
+            body.append(f'<rect x="{x:.1f}" y="{by}" width="{w:.1f}" height="8" rx="3" fill="{shades[i]}" '
+                        f'{regrow(.1 + i * .12, "X", "left", period, back, "reupG")}/>')
+            x += w + gap
+        # legend: items laid out by their own width (monospace 11.5px = 6.9px per char), wrapping if needed
+        lx, ly = float(bx), by + 34
+        for i, (lang, n) in enumerate(top):
+            label = f"{lang.lower()} {n / total:.1%}"
+            w = 15 + len(label) * 6.9 + 22
+            if lx + w > bx + bw + 22 and lx > bx:
+                lx, ly = float(bx), ly + 22
+            body.append(f'<g {again(.6 + i * .08)}><circle cx="{lx + 5:.1f}" cy="{ly}" r="4.5" fill="{shades[i]}"/>'
+                        f'<text x="{lx + 15:.1f}" y="{ly + 4}" class="fg" font-size="11.5">{escape(lang.lower())} '
+                        f'<tspan class="mu">{n / total:.1%}</tspan></text></g>')
+            lx += w
+        if not top:
+            body.append(f'<text x="36" y="{by + 38}" class="mu" font-size="12">no data yet (run the workflow)</text>')
+        return k.svg(W, H, t, css, "".join(body), "languages of the lines I wrote: "
+                     + ", ".join(f"{l} {n / total:.0%}" for l, n in top))
     return build
 
 
@@ -734,7 +1176,8 @@ def main() -> None:
     for name in TITLES:
         k.write(OUT, f"title-{name.lower()}", k.title(name))
     k.write(OUT, "activity", activity(data))
-    k.write(OUT, "langs", k.langs(data["langs"]))
+    k.write(OUT, "ghstats", ghstats(data))
+    k.write(OUT, "langs", langs_card(data))
     print(f"wrote {len(list(OUT.glob('*.svg')))} svg files to {OUT}")
 
 
