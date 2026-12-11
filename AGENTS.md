@@ -1,0 +1,101 @@
+# AGENTS.md
+
+Guide for anyone (human or agent) editing a **GitHub profile README that is made of generated SVGs**.
+This file is written to be copied as-is between the profile repos (`Cleler/Cleler` and `BUT-Lcoussy/.github`);
+only the section "This repo" differs.
+
+## How it works
+
+The README contains almost no text: every block (header, cards, headings, language bar…) is an SVG
+produced by Python, stdlib only, no dependencies. Each SVG exists in a `-light` and a `-dark` variant and the README
+picks one with `<picture>`:
+
+```html
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/x-dark.svg"><img alt="…" src="assets/x-light.svg" width="100%"></picture>
+```
+
+```
+scripts/build.py     what to draw: content, layout, GitHub API calls   (one per repo)
+scripts/svgkit.py    shared drawing toolkit                            (IDENTICAL in both repos)
+scripts/cards.py     drawing code only this repo needs (BUT-Lcoussy)   (optional, per repo)
+scripts/titlefont.json + make_titlefont.py + OFL-title-font.txt   headings drawn as paths (see below)
+assets/ or profile/assets/   generated output, committed
+.github/workflows/profile.yml   rebuilds the assets (cron + manual + on push to scripts/)
+```
+
+Run: `GITHUB_TOKEN=$(gh auth token) python3 scripts/build.py` (works without a token, API data is then missing).
+The workflow does the same and commits `assets/` when it changed.
+
+## Rules to keep everything consistent
+
+1. **Never edit a generated SVG by hand.** Change the script, rebuild. Delete stale files in the assets folder
+   when a slug is renamed (the build only adds/overwrites, it never cleans).
+2. **`svgkit.py` is shared and must stay byte-identical in both repos.** Do not put profile-specific code in it.
+   If something is needed by one profile only, put it in `scripts/cards.py` (or `build.py`). If it benefits both,
+   change `svgkit.py` and copy it to the other repo in the same session (`cp`, then `diff -q` to check).
+   Another session may overwrite it: check `git status`/`diff` before and after touching it.
+3. **Always go through `write(out, name, builder)`**: it produces both themes from one builder `build(t, mode)`.
+   Use only theme tokens (`t["fg"]`, `t["mu"]`, `t["ac"]`, `t["soft"]`, `t["off"]`, `t["line"]`, `t["card"]`,
+   `t["border"]`), never hard-coded colors, so light and dark stay in sync. Exceptions are real-world colors
+   (language colors in `LANG_COLORS`, the Liero scene in `motif_dig`).
+4. **Canvas is `W = 840` wide.** Full-width blocks are 840. Cards sit in rows: 1 card = 840 (`width="100%"`),
+   2 = 412 (`49%`), 3 = 272 (`32%`). A category always fills exactly one row; do not leave a half-empty row.
+   Keep paddings fixed: 36 px for full-width cards, 24 px for project cards.
+5. **Text**: monospace stack from svgkit (`MONO`), sizes 11.5–16. Sentences and names start with a capital
+   (`Year 1`, `Tutored project - Log Base`, project names as in the repo name). Language names keep their official casing.
+6. **Headings use the title font** (`text_path`): outlines from `titlefont.json`, so they look the same
+   everywhere. Only glyphs present in that file can be used (letters, digits, ` .,-_/&'()·→é`). To add one,
+   rerun `make_titlefont.py` (needs `fonttools`) and commit the json.
+7. **Animations are CSS only** (`@keyframes` through `kf()`), no JS, no web fonts, no external URLs:
+   GitHub renders SVGs inside `<img>`, scripts and external resources are blocked and links inside an SVG are
+   not clickable. Keyframe names must be unique inside one SVG. Prefer `transform`/`opacity`/`fill`.
+   Animations must look right at their first frame (screenshots and previews show frame 0).
+8. **Links live in the README**, not in SVGs: wrap the `<picture>` in `<a href>`. A pill drawn inside a card
+   is not clickable on its own.
+9. **Project cards**: `project(name, desc, langs, motif, cw, ch)`.
+   - `name`: repo name without the `BUT-N-` prefix, and without `SAE-`/`Pro-` when the category already says it.
+   - Languages come from the GitHub API (`repo_langs`: ≥ 5 % of the code, max 3, noise like Makefile/Dockerfile/HTML/CSS excluded).
+     Override in `FIXED_LANGS` only when the default branch does not reflect the real code, and say why in a comment.
+   - A **motif** returns `(css, svg_body)` drawn for an art box of x 280..400, y 28..122 (a 410×140 card).
+     The card moves/scales it (right edge; ×1.1 on wide cards; ×0.85 bottom-right on narrow ones), so never
+     hard-code a card size inside a motif.
+10. **Order in the README** follows `YEARS` in `build.py` (newest year first, then categories). When adding a
+    project: add it to `PROJECTS`, to its category in `YEARS`, rebuild, then add the `<a><picture>` line to the README
+    (same width class as its row).
+
+## Checking your work
+
+Open the SVGs in a browser, or screenshot the README locally:
+
+```bash
+chromium --headless --no-sandbox --virtual-time-budget=1500 --screenshot=out.png --window-size=860,2200 page.html
+```
+
+Look at light **and** dark, at the row layouts (no card alone on a half row, no empty vertical space), at text
+overflow in the narrow 272 px cards, and at the first animation frame. Validate XML with `xmllint --noout file.svg`.
+
+## This repo (Cleler/Cleler): personal profile
+
+- README: `README.md` at the root (GitHub shows it on github.com/Cleler). Assets: `assets/`.
+  Everything that defines this profile lives in `scripts/build.py`; there is no `cards.py` here.
+- **Header** (`header` in `build.py`), one SVG with three animations that must stay in sync:
+  - the `$ whoami` card: answers from `TITLES_WHOAMI` are typed after a stick figure, which grabs the line and
+    throws it next to "hey there, i'm" (`title_thrower`);
+  - after each throw the figure does one move from `MOVES` (order in `MOVE_ORDER`) that carries it to the other
+    end of the `whoami` line. Moves are written in a "forward" frame (start at x=0, end at `CROSS`) and mirrored
+    when the figure starts from the right. Never two flips in a row (`FLIPS`), and the number of titles must stay
+    **even** so the alternation and the figure's side are the same when the loop restarts;
+  - the title is erased by the shared cursor so that its last character goes exactly when the move ends,
+    then the next answer is typed right away;
+  - "I build …" below the name is an independent typewriter (`BUILD_WORDS`).
+  Timings are in seconds and go through `Track`: use `hold()` for anything that must switch instantly
+  (it uses `animation-timing-function: step-end`), `at()` for interpolated motion. Postures are angles in `POSES`.
+- Under the header, the row `github` / `email me` / `$ uses` is three separate images (links must be in the README):
+  their `width` percentages in `README.md` are computed from the pill texts (`pill_width`, `favorites_width`).
+  If a pill text changes, recompute them.
+- Project cards here use `svgkit.project(name, desc, lang, motif)` with a single language (`PROJECTS` in `build.py`).
+  Only `devcontainer-features` is shown in the README for now; the other cards are still generated.
+- The organisation card links to github.com/BUT-Lcoussy; its logo is the org avatar, downloaded and inlined.
+- Data from the API: login, location, latest pushed repo, streak and contribution calendar (GraphQL, needs a token),
+  languages (`LANG_EXCLUDE`, `REPO_EXCLUDE` for imported code that is not mine).
+- The workflow runs daily (06:00 UTC) and on pushes touching `scripts/build.py` or the workflow.
