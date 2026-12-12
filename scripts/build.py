@@ -41,7 +41,7 @@ PROJECTS = [
     ("alpine-setup", "alpine-setup", ["yash shell config for alpine", "linux, ready to deploy."], "Shell", k.motif_term(["$ apk add yash", "$ cp .yashrc ~", "$ exec yash"])),
 ]
 
-TITLES = ["Projects", "Organisations", "Activity", "Stack"]
+TITLES = ["Working on", "Projects", "Organisations", "Activity", "Stack"]
 
 STACK = [("linux", "#fcc624"), ("git", "#f05032"), ("docker", "#2496ed"), ("kubernetes", "#326ce5"),
          ("terraform", "#7b42bc"), ("github actions", "#2088ff"), ("python", "#3572a5"), ("go", "#00add8"),
@@ -606,6 +606,68 @@ ORG_NODES = [(560, 80, ""), (610, 80, ""), (660, 80, "v0.5"), (640, 40, ""), (70
 ORG_HOPS = [(0, 1), (1, 2), (1, 3), (3, 4), (2, 6), (4, 5), (6, 5), (5, 7)]
 
 
+# ------------------------------------------------------------------ working on
+WORKING_ON = ("homelab", ["A k0s cluster on home machines that hosts my", "services and projects, managed through gitops."],
+              ["k0s", "gitops", "pxe", "seaweedfs"])
+
+
+def homelab_card(name: str, desc: list[str], tags: list[str]):
+    """Full-width card: text and tags on the left; on the right three nodes boot over pxe one after the other,
+    then their seaweedfs volumes fill. Frame 0 shows the cluster up (everything on)."""
+    H, cyc = 150, 10.0
+    nodes = [(486 + i * 106, 34) for i in range(3)]
+    nw, nh = 92, 44
+    bar_y = 104
+
+    def build(t, mode):
+        cw = 7.2   # monospace advance at 12px
+        css = [k.kf("hlpulse", [(0, "opacity:1"), (50, "opacity:.25"), (100, "opacity:1")]),
+               ".hlp{animation:hlpulse 1.6s ease-in-out infinite}",
+               k.kf("hlflow", [(0, "stroke-dashoffset:12"), (100, "stroke-dashoffset:0")]),
+               f".hlf{{stroke:{t['ac']};stroke-dasharray:3 3;animation:hlflow .8s linear infinite}}"]
+        body = [k.card(W, H), f'<text x="36" y="44" class="fg" font-size="16" font-weight="700">{escape(name)}</text>']
+        tx = 36 + len(name) * 9.6 + 14   # "in progress" tag after the name
+        body.append(f'<rect x="{tx}" y="30" width="96" height="19" rx="9.5" fill="{t["soft"]}"/>'
+                    f'<circle class="hlp" cx="{tx + 12}" cy="39.5" r="3.5" fill="{t["ac"]}"/>'
+                    f'<text x="{tx + 21}" y="43.5" class="ac" font-size="11">in progress</text>')
+        body += [f'<text x="36" y="{72 + i * 18}" class="mu" font-size="12">{escape(l)}</text>' for i, l in enumerate(desc)]
+        x = 36
+        for tag in tags:
+            w = 16 + len(tag) * 6.9
+            body.append(f'<rect x="{x}" y="{H - 40}" width="{w:.1f}" height="20" rx="10" fill="none" stroke="{t["border"]}"/>'
+                        f'<text x="{x + w / 2:.1f}" y="{H - 26}" class="fg" font-size="11.5" text-anchor="middle">{escape(tag)}</text>')
+            x += w + 8
+        # nodes: on until 50%, off at 52%, boot one by one (pxe) at 58/64/70%, volumes refill after their node
+        for i, (nx, ny) in enumerate(nodes):
+            boot = 58 + i * 6
+            css.append(k.kf(f"hln{i}", [(0, "opacity:1"), (50, "opacity:1"), (50.01, "opacity:.35"),
+                                        (boot, "opacity:.35"), (boot + .01, "opacity:1"), (100, "opacity:1")]))
+            css.append(k.kf(f"hll{i}", [(0, f"fill:{t['ac']}"), (50, f"fill:{t['ac']}"), (50.01, f"fill:{t['off']}"),
+                                        (boot - 4, f"fill:{t['off']}"), (boot - 3, f"fill:{t['mu']}"),
+                                        (boot - 2, f"fill:{t['off']}"), (boot - 1, f"fill:{t['mu']}"),
+                                        (boot, f"fill:{t['off']}"), (boot + .01, f"fill:{t['ac']}"),
+                                        (100, f"fill:{t['ac']}")]))
+            css.append(k.kf(f"hlv{i}", [(0, "transform:scaleX(1)"), (50, "transform:scaleX(1)"),
+                                        (50.01, "transform:scaleX(0)"), (boot + 4, "transform:scaleX(0)"),
+                                        (boot + 16, "transform:scaleX(1)"), (100, "transform:scaleX(1)")]))
+            anim = lambda n: f'style="animation:{n} {cyc}s linear infinite"'
+            body.append(f'<g {anim(f"hln{i}")}>'
+                        f'<rect x="{nx}" y="{ny}" width="{nw}" height="{nh}" rx="6" fill="{t["card"]}" stroke="{t["border"]}"/>'
+                        f'<path d="M{nx + 12} {ny + 30}h34M{nx + 12} {ny + 35}h22" stroke="{t["line"]}" stroke-width="2" stroke-linecap="round"/>'
+                        f'<text x="{nx + 12}" y="{ny + 20}" class="fg" font-size="11.5">node-{i + 1}</text>'
+                        f'<path class="hlf" d="M{nx + nw / 2} {ny + nh}V{bar_y}" fill="none"/></g>'
+                        f'<circle cx="{nx + nw - 14}" cy="{ny + 16}" r="3.5" {anim(f"hll{i}")}/>')
+            # this node's seaweedfs volume, one third of the shared bar
+            body.append(f'<rect x="{nx}" y="{bar_y}" width="{nw}" height="8" rx="4" fill="{t["off"]}"/>'
+                        f'<rect x="{nx}" y="{bar_y}" width="{nw * (.85 - i * .15):.1f}" height="8" rx="4" fill="{t["ac"]}" '
+                        f'style="transform-box:fill-box;transform-origin:left;animation:hlv{i} {cyc}s {EASE_RE} infinite"/>')
+        body.append(f'<text x="{nodes[0][0]}" y="{bar_y + 26}" class="mu" font-size="11.5">seaweedfs volumes</text>'
+                    f'<text x="{nodes[-1][0] + nw}" y="{bar_y + 26}" class="mu" font-size="11.5" text-anchor="end">'
+                    f'k0s · {len(nodes)} nodes</text>')
+        return k.svg(W, H, t, "".join(css), "".join(body), f"{name} — {' '.join(desc)}")
+    return build
+
+
 def org_card(repo_count: int | None, avatar: str | None):
     H = 160
 
@@ -1075,11 +1137,12 @@ def main() -> None:
     for slug, name, desc, lang, motif in PROJECTS:
         k.write(OUT, f"project-{slug}", k.project(name, desc, lang, motif))
     k.write(OUT, "stack", k.stack(STACK))
+    k.write(OUT, "working-homelab", homelab_card(*WORKING_ON))
     data = fetch()
     k.write(OUT, "header", header(data))
     k.write(OUT, "org-but-lcoussy", org_card(data["org_repos"], data["org_avatar"]))
     for name in TITLES:
-        k.write(OUT, f"title-{name.lower()}", k.title(name))
+        k.write(OUT, f"title-{name.lower().replace(' ', '-')}", k.title(name))
     k.write(OUT, "activity", activity(data))
     k.write(OUT, "ghstats", ghstats(data))
     k.write(OUT, "langs", langs_card(data))

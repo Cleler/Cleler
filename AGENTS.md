@@ -93,6 +93,9 @@ overflow in the narrow 272 px cards, and at the first animation frame. Validate 
 - Under the header, the row `github` / `email me` / `$ uses` is three separate images (links must be in the README):
   their `width` percentages in `README.md` are computed from the pill texts (`pill_width`, `favorites_width`).
   If a pill text changes, recompute them.
+- **Working on** (above Projects): full-width cards for unfinished work, no link while there is no public repo.
+  `homelab_card` (`WORKING_ON`): text and tags on the left, three nodes that boot over pxe one after the other
+  and refill their seaweedfs volumes on the right (10 s loop, frame 0 shows the cluster up).
 - Project cards here use `svgkit.project(name, desc, lang, motif)` with a single language (`PROJECTS` in `build.py`).
   Only `devcontainer-features` is shown in the README for now; the other cards are still generated.
 - The organisation card links to github.com/BUT-Lcoussy; its logo is the org avatar, downloaded and inlined.

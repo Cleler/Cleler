@@ -3,6 +3,12 @@
 
 <br>
 
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/title-working-on-dark.svg"><img alt="working on" src="assets/title-working-on-light.svg" width="100%"></picture>
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/working-homelab-dark.svg"><img alt="homelab — a k0s cluster on home machines, managed through gitops, pxe boot, seaweedfs storage" src="assets/working-homelab-light.svg" width="100%"></picture>
+
+<br>
+
 <picture><source media="(prefers-color-scheme: dark)" srcset="assets/title-projects-dark.svg"><img alt="projects" src="assets/title-projects-light.svg" width="100%"></picture>
 
 <a href="https://github.com/Cleler/devcontainer-features"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/project-devcontainer-features-dark.svg"><img alt="devcontainer-features" src="assets/project-devcontainer-features-light.svg" width="49%"></picture></a>
