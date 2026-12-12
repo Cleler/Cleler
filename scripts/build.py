@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from html import escape
@@ -790,7 +791,7 @@ def fetch() -> dict:
 
 
 # ------------------------------------------------------------------ activity blocks
-# Three cards: stats + contribution grid (with a brick breaker), github stats, languages.
+# Three cards: stats + contribution grid (with the snake), github stats, languages.
 # Every element plays an entrance animation, then replays it every RELOAD seconds, a little
 # staggered from one element to the next (the "reload" effect).
 RELOAD = 14.0
@@ -840,170 +841,72 @@ def regrow_kf(name: str, axis: str, period: float) -> str:
                        (b, f"transform:scale{axis}(1)"), (100, f"transform:scale{axis}(1)")])
 
 
-_GAME_CLOCK: dict = {}
+# The contribution grid game is Platane/snk (MIT): the workflow runs it before this script and writes
+# its raw SVG to assets/snake.svg; the activity card inlines it, recolored with the theme tokens.
+SNAKE = OUT / "snake.svg"
+SNAKE_PERIOD = 30.0   # used only when there is no snake yet (static grid)
+
+
+def snake_period() -> float:
+    """Loop length of the snake, in seconds (snk writes it as `<n>ms` on every animation)."""
+    if SNAKE.exists():
+        m = re.search(r"(\d+)ms", SNAKE.read_text())
+        if m:
+            return int(m.group(1)) / 1000
+    return SNAKE_PERIOD
 
 
 def game_clock(data) -> tuple[float, float]:
-    """(loop length, moment the bricks come back) of the contribution-graph game. All three activity cards
-    replay their entrance at that moment, so the whole activity section reloads together with the graph."""
-    key = json.dumps(data["weeks"])
-    if key not in _GAME_CLOCK:
-        weeks = data["weeks"] or [[0] * 7 for _ in range(53)]
-        grid_w = len(weeks) * 14 - 3
-        gx, gy = (W - grid_w) / 2, 118
-        _, _, period, back = brick_breaker(k.THEMES["light"], k.LEVELS["light"], weeks, gx, gy, 11, 3, gy + 7 * 14 + 10)
-        _GAME_CLOCK[key] = (period, back)
-    return _GAME_CLOCK[key]
+    """(loop length, moment the grid comes back) of the contribution-graph game. All three activity cards
+    replay their entrance at that moment, so the whole activity section reloads together with the graph.
+    The snake's grid comes back when its loop restarts."""
+    p = snake_period()
+    return p, p
+
+
+def snake(t, lv) -> tuple[str, str, float, float] | None:
+    """snk's SVG as (css, body, width, height) for our document: its classes and keyframes get an `sk`
+    prefix (no clash with the card's), its colors become theme tokens. None when there is no snake yet."""
+    if not SNAKE.exists():
+        return None
+    s = SNAKE.read_text()
+    vb = [float(v) for v in re.search(r'viewBox="([^"]+)"', s).group(1).split()]
+    css = re.search(r"<style>(.*?)</style>", s, re.S).group(1)
+    body = s[s.index("</style>") + 8:s.rindex("</svg>")]
+    colors = {"cb": "transparent", "cs": t["ac"], "ce": lv[0], **{f"c{i}": c for i, c in enumerate(lv)}}
+    css = re.sub(r":root\{[^}]*\}", ".sk{" + ";".join(f"--{n}:{c}" for n, c in colors.items()) + "}", css)
+    css = re.sub(r"@keyframes (\w+)", r"@keyframes sk\1", css)
+    css = re.sub(r"animation-name:(\w+)", r"animation-name:sk\1", css)
+    css = re.sub(r"\.([a-z]\w*)(?=[^{}]*\{)", r".sk\1", css).replace(".sksk{", ".sk{")
+    body = re.sub(r'class="([^"]+)"', lambda m: 'class="' + " ".join("sk" + c for c in m.group(1).split()) + '"', body)
+    return css, f'<g class="sk" transform="translate({-vb[0]},{-vb[1]})">{body}</g>', vb[2], vb[3]
 
 
 def fmt_int(n) -> str:
     return f"{n:,}" if isinstance(n, int) else str(n)
 
 
-def brick_breaker(t, lv, weeks, gx, gy, cell, gap, floor_y, seed=7):
-    """The contribution calendar as bricks: the days with contributions are bricks, a ball breaks them,
-    a paddle under the grid sends it back towards one of the bricks left. When the wall is down,
-    the bricks come back column by column and the game starts again."""
-    import random
-    rnd = random.Random(seed)
-    step = cell + gap
-    bricks = [(wi, di, lv[lev]) for wi, days in enumerate(weeks) for di, lev in enumerate(days) if lev > 0]
-    rect = lambda b: (gx + b[0] * step, gy + b[1] * step, gx + b[0] * step + cell, gy + b[1] * step + cell)
-    left, right, top = gx - 4, gx + len(weeks) * step - gap + 4, gy - 10
-    r, speed, pw = 2.8, 190.0, 34
-    paddle_y = floor_y
-    alive = set(range(len(bricks)))
-    hit_at, x, y = {}, (left + right) / 2, paddle_y - r - 1
-    launch, t_, dt = .8, 0.0, 1 / 240
-    ball = [(0.0, x, y)]
-    pad = [(0.0, x)]
-
-    def aim(x, y):
-        if not alive:
-            return 0.0, -speed
-        # the bricks reachable with the steepest shots first, a bit of randomness among the best ones
-        def slope(i):
-            bx0, by0, bx1, by1 = rect(bricks[i])
-            return abs((bx0 + bx1) / 2 - x) / max(1.0, y - (by0 + by1) / 2)
-        best = sorted(alive, key=slope)[:3]
-        tx0, ty0, tx1, ty1 = rect(bricks[rnd.choice(best)])
-        ax, ay = (tx0 + tx1) / 2 - x, (ty0 + ty1) / 2 - y
-        n = math.hypot(ax, ay) or 1
-        vx, vy = ax / n * speed, ay / n * speed
-        if vy > -speed * .45:                          # never too flat
-            vy = -speed * .45
-            vx = math.copysign(math.sqrt(speed ** 2 - vy ** 2), vx or 1)
-        return vx, vy
-
-    t_ = launch
-    ball.append((t_, x, y))
-    pad.append((launch, x))          # the paddle waits under the ball until it is served
-    vx, vy = aim(x, y)
-    px, last_pad = x, launch
-    limit = 48.0
-    while alive and t_ < limit:
-        nx, ny = x + vx * dt, y + vy * dt
-        bounced = False
-        if nx < left + r or nx > right - r:
-            vx, bounced = -vx, True
-        if ny < top + r:
-            vy, bounced = -vy, True
-        for i in list(alive):
-            x0, y0, x1, y1 = rect(bricks[i])
-            if x0 - r <= nx <= x1 + r and y0 - r <= ny <= y1 + r:
-                alive.discard(i)
-                hit_at[i] = t_
-                if x0 - r <= x <= x1 + r:              # came from above/below
-                    vy = -vy
-                else:
-                    vx = -vx
-                bounced = True
-                break
-        if ny > paddle_y - r and vy > 0:               # paddle: send it towards a brick still standing
-            y = paddle_y - r
-            pad.append((t_, x))
-            target = min(alive, key=lambda i: abs((rect(bricks[i])[0] + rect(bricks[i])[2]) / 2 - x)
-                         / max(1.0, y - (rect(bricks[i])[1] + rect(bricks[i])[3]) / 2)) if alive else None
-            if target is not None:
-                bx0, by0, bx1, by1 = rect(bricks[target])
-                if abs((bx0 + bx1) / 2 - x) / max(1.0, y - (by0 + by1) / 2) > 1.2:
-                    # too low or too far aside for a clean shot: the paddle keeps the ball and carries it under
-                    # the brick, then serves it almost straight up
-                    goal = min(max((bx0 + bx1) / 2 + rnd.uniform(-3, 3), left + pw / 2), right - pw / 2)
-                    ball.append((t_, x, y))
-                    t_ += .15 + abs(goal - x) / 260
-                    x = goal
-                    ball.append((t_, x, y))
-                    pad.append((t_, x))
-            vx, vy = aim(x, y)
-            bounced = True
-            last_pad = t_
-        if bounced:
-            ball.append((t_, x, y))
-        else:
-            x, y = nx, ny
-        if bounced:
-            x, y = x + vx * dt, y + vy * dt
-        t_ += dt
-        # the paddle drifts to where the ball will come down
-        if vy > 0 and t_ - pad[-1][0] > .25:
-            land = x + vx * (paddle_y - y) / vy
-            land = min(max(land, left + pw / 2), right - pw / 2)
-            pad.append((t_, land if abs(land - pad[-1][1]) < speed * (t_ - pad[-1][0]) * 1.5 else pad[-1][1]))
-    end_game = t_
-    ball.append((end_game, x, y))
-    print(f"brick breaker: {len(hit_at)}/{len(bricks)} bricks in {end_game:.1f}s")
-    # reload: the ball fades, bricks come back column by column, paddle back to the middle
-    cols = len(weeks)
-    reload_start, per_col = end_game + .5, .035
-    total = round(reload_start + cols * per_col + 1.2, 3)
-    home = ((left + right) / 2, paddle_y - r - 1)
-    btrack = Track(total, lambda x, y, o: f"opacity:{o};transform:translate({x:.1f}px,{y:.1f}px)")
-    for tt, bx, by in ball:
-        btrack.at(tt, bx, by, 1)
-    btrack.at(end_game + .3, x, y, 0).hold(total - .6, *home, 0).at(total - .3, *home, 1).at(total, *home, 1)
-    ptrack = Track(total, lambda x: f"transform:translateX({x - pw / 2:.1f}px)")
-    for tt, xx in pad:
-        ptrack.at(tt, min(max(xx, left + pw / 2), right - pw / 2))
-    ptrack.at(end_game + .4, pad[-1][1]).at(total - .5, home[0]).at(total, home[0])
-    css = [btrack.css("bb"), ptrack.css("bp")]
-    body = []
-    for i, (wi, di, color) in enumerate(bricks):
-        x0, y0, _, _ = rect(bricks[i])
-        tr = Track(total, lambda o, sc: f"opacity:{o};transform:scale({sc})")
-        tr.at(0, 1, 1)
-        if i in hit_at:
-            h = hit_at[i]
-            tr.at(h, 1, 1).at(h + .06, 1, 1.35).at(h + .2, 0, .2)
-            back = reload_start + wi * per_col
-            tr.hold(back, 0, .2).at(back + .25, 1, 1.15).at(back + .4, 1, 1)
-        tr.frames[round(total, 3)] = tr.fmt(1, 1)
-        css.append(tr.css(f"k{i}"))
-        body.append(f'<rect class="k{i}" x="{x0:.1f}" y="{y0}" width="{cell}" height="{cell}" rx="2.5" fill="{color}" '
-                    f'style="transform-box:fill-box;transform-origin:center"/>')
-    body.append(f'<rect class="bp" x="0" y="{paddle_y}" width="{pw}" height="4" rx="2" fill="{t["ac"]}"/>')
-    body.append(f'<circle class="bb" r="{r}" fill="{t["fg"]}"/>')
-    return "".join(css), "".join(body), total, reload_start
-
-
 def activity(data):
-    """Five big numbers, then the contribution calendar played as a brick breaker."""
+    """Five big numbers, then the contribution calendar eaten by a snake (Platane/snk)."""
     weeks = data["weeks"] or [[0] * 7 for _ in range(53)]
     na = lambda v: "—" if v is None else v
     stats = [(fmt_int(na(data["contribs"])), "contributions"), (data["repos"], "public repos"),
              (data["stars"], "stars"), (data["followers"], "followers"),
              (f'{data["longest"]}d' if data["longest"] is not None else "—", "longest streak")]
-    cell, gap = 11, 3
-    grid_w = len(weeks) * (cell + gap) - gap
-    gx, gy, sep = (W - grid_w) / 2, 118, 100
-    floor_y = gy + 7 * (cell + gap) + 10
-    H = floor_y + 40
+    cell, gap, sep, gy = 11, 3, 100, 112
+    has_snake = SNAKE.exists()
+    if has_snake:   # snk's whole picture (snake lane, grid, progress bar) scaled to the card's inner width
+        _, _, sw, sh = snake(k.THEMES["light"], k.LEVELS["light"])
+        scale = (W - 72) / sw
+        H = gy + sh * scale + 40
+    else:           # no snake yet: the plain calendar
+        grid_w = len(weeks) * (cell + gap) - gap
+        gx = (W - grid_w) / 2
+        H = gy + 7 * (cell + gap) + 60
 
     def build(t, mode):
         lv = k.LEVELS[mode]
-        # the card reloads when the contribution graph does (when the bricks come back), not on its own clock
-        gcss, game, period, back = brick_breaker(t, lv, weeks, gx, gy, cell, gap, floor_y)
-        assert (period, back) == game_clock(data), "the three activity cards must share the game clock"
+        period, back = game_clock(data)   # the card reloads when the snake's grid comes back
         sync = lambda d: _again(d, period=period, start=back, name="againG")
         css, body = reload_css("rise") + again_kf("againG", period), [k.card(W, H)]
         col = (W - 72) / len(stats)
@@ -1012,12 +915,14 @@ def activity(data):
             body.append(f'<g {sync(.1 + i * .06)}><text x="{x:.1f}" y="58" class="fg" font-size="26" font-weight="700">'
                         f'{escape(str(v))}</text><text x="{x:.1f}" y="78" class="mu" font-size="11.5">{label}</text></g>')
         body.append(f'<path d="M36 {sep}.5H{W - 36}" stroke="{t["border"]}" {sync(.4)}/>')
-        for wi, days in enumerate(weeks):           # empty days, under the bricks
-            for di in range(len(days)):
-                body.append(f'<rect x="{gx + wi * (cell + gap):.1f}" y="{gy + di * (cell + gap)}" width="{cell}" '
-                            f'height="{cell}" rx="2.5" fill="{lv[0]}"/>')
-        css += gcss
-        body.append(game)
+        if has_snake:
+            scss, game, _, _ = snake(t, lv)
+            css += scss
+            body.append(f'<g transform="translate(36 {gy}) scale({scale:.4f})">{game}</g>')
+        else:
+            body += [f'<rect x="{gx + wi * (cell + gap):.1f}" y="{gy + 10 + di * (cell + gap)}" width="{cell}" '
+                     f'height="{cell}" rx="2.5" fill="{lv[lev]}"/>'
+                     for wi, days in enumerate(weeks) for di, lev in enumerate(days)]
         ly = H - 14
         body.append(f'<g {sync(.6)}><text x="36" y="{ly}" class="mu" font-size="10.5">last 12 months · updated '
                     f'{date.today():%Y-%m-%d}</text>')

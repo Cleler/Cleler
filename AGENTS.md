@@ -101,12 +101,15 @@ overflow in the narrow 272 px cards, and at the first animation frame. Validate 
 - **Activity** is three cards (`activity`, `ghstats`, `langs_card` in `build.py`). Every element plays an entrance
   animation then replays it every `RELOAD` seconds (`again()` / `regrow()`); keep one keyframe set per card
   (`reload_css(...)`), and remember an element with an animation *list* has one delay per animation.
-  The contribution calendar is a brick breaker (`brick_breaker`): days with contributions are bricks, the ball
-  physics is simulated in Python and written as keyframes at each bounce; the paddle may carry the ball under a
-  brick that cannot be reached with a steep shot, so every game clears the wall. The three activity cards do not
-  use the 14 s `RELOAD` clock: they replay their entrance when the bricks come back. `game_clock(data)` gives the
-  game's loop length and that moment, and every card uses it (`again`/`regrow` with `period`, `start` and the
-  `againG`/`reupG` keyframes). When the game is replaced (twcg), feed its loop length and reload moment there.
+  The contribution calendar is the snake from [Platane/snk](https://github.com/Platane/snk) (MIT): the workflow
+  runs `Platane/snk/svg-only` before `build.py` and writes its raw SVG to `assets/snake.svg`; `snake()` inlines it
+  in the card with its classes and keyframes prefixed `sk` and its colors replaced by the theme tokens
+  (`LEVELS`, `t["ac"]` for the snake), so one raw file serves both themes. Without that file the card shows a
+  static calendar. The three activity cards do not use the 14 s `RELOAD` clock: they replay their entrance when
+  the snake's loop restarts. `game_clock(data)` gives that loop length (read from the snake SVG) and that moment,
+  and every card uses it (`again`/`regrow` with `period`, `start` and the `againG`/`reupG` keyframes).
+  To refresh the snake locally: `docker run --rm -v "$PWD/assets:/out" -e INPUT_GITHUB_USER_NAME=Cleler
+  -e INPUT_GITHUB_TOKEN=$(gh auth token) -e INPUT_OUTPUTS=/out/snake.svg platane/snk` (the action's image).
 - **Languages** = the lines I added, file by file, over every public repo I committed to (mine, my orgs',
   open source), all years, merge commits excluded, generated files included (`contributed_langs`). Language comes
   from the file extension (`EXT_LANG`). Per-commit counts are cached in `assets/lang-cache.json` (commit ids and
