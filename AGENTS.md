@@ -19,6 +19,7 @@ scripts/build.py     what to draw: content, layout, GitHub API calls   (one per 
 scripts/svgkit.py    shared drawing toolkit                            (IDENTICAL in both repos)
 scripts/cards.py     drawing code only this repo needs (BUT-Lcoussy)   (optional, per repo)
 scripts/titlefont.json + make_titlefont.py + OFL-title-font.txt   headings drawn as paths (see below)
+scripts/logos.json + make_logos.py   brand logos from Simple Icons (Cleler/Cleler only)
 assets/ or profile/assets/   generated output, committed
 .github/workflows/profile.yml   rebuilds the assets (cron + manual + on push to scripts/)
 ```
@@ -117,4 +118,15 @@ overflow in the narrow 272 px cards, and at the first animation frame. Validate 
   open source), all years, merge commits excluded, generated files included (`contributed_langs`). Language comes
   from the file extension (`EXT_LANG`). Per-commit counts are cached in `assets/lang-cache.json` (commit ids and
   numbers only); bump `LANG_RULES_VERSION` when the counting rules change so the cache is rebuilt.
+- **Stack** is drawn like a GitHub Actions run graph (`workflow(PIPELINE)`): stages left to right, a stage with
+  several jobs is a matrix (tabbed box) whose jobs start together. Each job goes queued → running (spinner) → done,
+  and while it runs it opens a panel listing its tools (one at a time: below the job, else above, else beside it,
+  always inside the graph area). Each tool's logo then leaves the panel and is pushed at the end of its stage's row
+  in the **artifacts** queue under the graph (one row per stage, a gap between jobs). After "success" the queue is
+  emptied front first and the run goes back to queued with an empty queue, which is frame 0.
+  Stages, jobs and tools are in `PIPELINE` (official casing). Logos are vendored in `scripts/logos.json` by
+  `make_logos.py`: Simple Icons paths (CC0, a few MIT/CC-BY, license kept per logo; tool → slug in `SLUGS`), the
+  projects' own artwork for gRPC, k0s and SeaweedFS (`ART`, embedded as isolated svg images, light/dark variants,
+  cropped with `crop`/`CLIP`) and a drawn icon for PXE (`DRAWN`). Rerun it when a tool is added. A brand color
+  without enough contrast on a theme's card falls back to `t["fg"]` (`logo()`, `contrast()`).
 - The workflow runs daily (06:00 UTC) and on pushes touching `scripts/build.py` or the workflow.

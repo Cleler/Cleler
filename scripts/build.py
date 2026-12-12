@@ -43,9 +43,21 @@ PROJECTS = [
 
 TITLES = ["Working on", "Projects", "Organisations", "Activity", "Stack"]
 
-STACK = [("linux", "#fcc624"), ("git", "#f05032"), ("docker", "#2496ed"), ("kubernetes", "#326ce5"),
-         ("terraform", "#7b42bc"), ("github actions", "#2088ff"), ("python", "#3572a5"), ("go", "#00add8"),
-         ("bash", "#89e051"), ("javascript", "#f1e05a"), ("html/css", "#e34c26"), ("mysql", "#4479a1")]
+# the stack as a CI workflow graph: stages run one after the other, a stage can hold parallel jobs (a matrix);
+# each job opens on its tools while it runs. Names keep their official casing.
+PIPELINE = [
+    ("Code", [("Languages", ["Go", "Python", "TypeScript", "JavaScript", "Shell"]),
+              ("Frameworks", ["FastAPI", "Gin", "gRPC", "React", "NestJS", "Tailwind CSS"]),
+              ("Databases", ["PostgreSQL", "MySQL", "SQLite"]),
+              ("ML", ["PyTorch", "scikit-learn", "pandas", "Jupyter"])]),
+    ("Versioning", [("Versioning", ["Git", "GitHub", "GitLab"])]),
+    ("CI/CD", [("CI/CD", ["GitHub Actions", "GitLab CI"])]),
+    ("Deploy", [("Containers", ["Docker", "Docker Compose", "Dev Containers"]),
+                ("Clusters", ["Kubernetes", "k0s"]),
+                ("Provisioning", ["Terraform", "PXE boot"])]),
+    ("Run", [("Systems", ["Linux", "Alpine Linux"]), ("Storage", ["SeaweedFS"])]),
+]
+LOGOS = json.loads((Path(__file__).with_name("logos.json")).read_text())["logos"]   # make_logos.py (Simple Icons)
 
 def ago(iso: str | None) -> str:
     if not iso:
@@ -606,6 +618,187 @@ ORG_NODES = [(560, 80, ""), (610, 80, ""), (660, 80, "v0.5"), (640, 40, ""), (70
 ORG_HOPS = [(0, 1), (1, 2), (1, 3), (3, 4), (2, 6), (4, 5), (6, 5), (5, 7)]
 
 
+# ------------------------------------------------------------------ stack
+def luminance(hex_color: str) -> float:
+    """WCAG relative luminance of #rrggbb."""
+    lin = lambda c: c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4
+    r, g, b = (lin(int(hex_color[i:i + 2], 16) / 255) for i in (1, 3, 5))
+    return .2126 * r + .7152 * g + .0722 * b
+
+
+def contrast(c1: str, c2: str) -> float:
+    l1, l2 = sorted((luminance(c1), luminance(c2)), reverse=True)
+    return (l1 + .05) / (l2 + .05)
+
+
+def logo(tool: str, t: dict, mode: str, size: float) -> str:
+    """Brand logo of a tool drawn in a size x size box at the origin. Simple Icons paths take their brand color
+    (the text color when it would not show on the theme); project artwork is an isolated svg image."""
+    lg = LOGOS[tool]
+    if mode in lg:   # artwork with its own styles: kept in its own document
+        return f'<image width="{size}" height="{size}" href="{lg[mode]}"/>'
+    c = lg["hex"] or t["fg"]
+    # would not show on this theme's card (bright brand colors stay on light: their shapes are big enough)
+    if contrast(c, t["card"]) < (2.5 if mode == "dark" else 1.3):
+        c = t["fg"]
+    rule = ' fill-rule="evenodd"' if lg.get("evenodd") else ""
+    return f'<path transform="scale({size / 24:.4f})" d="{lg["path"]}" fill="{c}"{rule}/>'
+
+
+def workflow(stages):
+    """The stack drawn like a GitHub Actions run graph, filling an artifacts queue.
+    Stages run left to right; the jobs of a stage (a matrix, in a tabbed box) start together and open one
+    after the other on their tools. Each tool logo then leaves the panel and is pushed at the end of its
+    stage's row in the artifacts queue under the graph. After "success" the queue is emptied (front first)
+    and the run goes back to queued with an empty queue, which is frame 0."""
+    JW, JH, PITCH, PAD = 116, 32, 40, 8          # job box, row pitch, padding inside a matrix
+    TOP, LINE = 62, .4                           # matrix box top, edge light-up
+    CW, ROW, ICON, QI = 6.9, 24, 18, 22          # advance at 11.5px, panel row, panel logo, queue logo
+    QP, QROW, QGAP, QLABEL = 28, 32, 12, 104     # queue: logo pitch, row pitch, gap between jobs, label column
+    EMIT, FLY, DRAIN = .22, .6, .05              # between two logos leaving a panel, flight, between two dequeues
+    widths = [JW + 2 * PAD if len(jobs) > 1 else JW for _, jobs in stages]
+    gap = (W - 72 - sum(widths)) / (len(stages) - 1)
+    xs = [36 + sum(widths[:i]) + i * gap for i in range(len(stages))]
+    port_y = TOP + PAD + JH / 2
+    graph_b = TOP + 2 * PAD + max(len(j) for _, j in stages) * PITCH - (PITCH - JH)
+    tools = [tl for _, jobs in stages for _, tls in jobs for tl in tls]
+    sep_y = graph_b + 22
+    q_top = sep_y + 38
+    H = q_top + len(stages) * QROW + 6
+    slots = {}
+    for si, (_, jobs) in enumerate(stages):      # one row per stage, a small gap between its jobs
+        x = 36 + QLABEL
+        for _, tls in jobs:
+            for tl in tls:
+                slots[tl] = (x, q_top + si * QROW)
+                x += QP
+            x += QGAP
+
+    # timeline (seconds): the run, success, then the queue is emptied and the run is queued again
+    t, plan, edges = .6, [], []
+    for _, jobs in stages:
+        start, rows = t, []
+        for _, tls in jobs:
+            opened = t
+            emits = [opened + .5 + r * EMIT for r in range(len(tls))]
+            t = emits[-1] + .45
+            rows.append((start, opened, emits, t))
+        plan.append(rows)
+        edges.append(t)
+        t += LINE
+    run0, finish = plan[0][0][0], t - LINE + FLY
+    drain = {tl: finish + 2.6 + i * DRAIN for i, tl in enumerate(tools)}
+    reset = drain[tools[-1]] + .6
+    cyc = reset + .8
+    pct = lambda sec: sec / cyc * 100
+    step = lambda name, pts: k.kf(name, [(pct(sec), v) for sec, v in pts] + [(100, pts[-1][1])])
+    stepped = lambda name: f'style="animation:{name} {cyc:.2f}s step-end infinite"'
+
+    def build(t, mode):
+        css = [k.kf("wfspin", [(0, "transform:rotate(0)"), (100, "transform:rotate(360deg)")]),
+               ".wfs{transform-box:fill-box;transform-origin:center;animation:wfspin .9s linear infinite}"]
+        body, over, fly = [k.card(W, H)], [], []
+        # header: workflow name, trigger, status
+        body.append(f'<text x="36" y="34" class="fg" font-size="13" font-weight="700">stack.yml</text>'
+                    f'<text x="{36 + 10 * 7.8:.1f}" y="34" class="mu" font-size="11.5">on: push</text>')
+        css.append(step("wfq", [(0, "opacity:1"), (run0, "opacity:0"), (reset, "opacity:1")]))
+        css.append(step("wfrun", [(0, "opacity:0"), (run0, "opacity:1"), (finish, "opacity:0")]))
+        css.append(step("wfok", [(0, "opacity:0"), (finish, "opacity:1"), (reset, "opacity:0")]))
+        sx = W - 36
+        body.append(f'<text x="{sx}" y="34" class="mu" font-size="11.5" text-anchor="end" {stepped("wfq")}>queued</text>'
+                    f'<text x="{sx}" y="34" class="ac" font-size="11.5" text-anchor="end" {stepped("wfrun")}>in progress</text>'
+                    f'<text x="{sx}" y="34" class="ac" font-size="11.5" text-anchor="end" {stepped("wfok")}>'
+                    f'success · {finish - run0:.0f}s</text>')
+        # edges between stages: grey, lit when the stage before is done, until the run is queued again
+        for i in range(len(stages) - 1):
+            x0, x1 = xs[i] + widths[i], xs[i + 1]
+            ln = x1 - x0
+            body.append(f'<path d="M{x0:.1f} {port_y}H{x1:.1f}" stroke="{t["line"]}" stroke-width="1.5"/>')
+            css.append(k.kf(f"wfe{i}", [(0, f"stroke-dashoffset:{ln:.1f}"), (pct(edges[i]), f"stroke-dashoffset:{ln:.1f}"),
+                                        (pct(edges[i] + LINE), "stroke-dashoffset:0"), (pct(reset), "stroke-dashoffset:0"),
+                                        (pct(reset) + .01, f"stroke-dashoffset:{ln:.1f}"), (100, f"stroke-dashoffset:{ln:.1f}")]))
+            body.append(f'<path d="M{x0:.1f} {port_y}H{x1:.1f}" stroke="{t["ac"]}" stroke-width="1.5" '
+                        f'stroke-dasharray="{ln:.1f}" style="animation:wfe{i} {cyc:.2f}s linear infinite"/>')
+        for si, ((stage, jobs), x, w) in enumerate(zip(stages, xs, widths)):
+            if len(jobs) > 1:   # matrix: tab with the stage name, box around the jobs
+                tw = 16 + len(stage) * 7.2
+                bh = 2 * PAD + len(jobs) * PITCH - (PITCH - JH)
+                body.append(f'<rect x="{x:.1f}" y="{TOP - 18}" width="{tw:.1f}" height="22" rx="5" class="card"/>'
+                            f'<rect x="{x:.1f}" y="{TOP}" width="{w}" height="{bh}" rx="7" class="card"/>'
+                            f'<rect x="{x + 1:.1f}" y="{TOP - 2}" width="{tw - 2:.1f}" height="4" fill="{t["card"]}"/>'
+                            f'<text x="{x + 8:.1f}" y="{TOP - 4}" class="mu" font-size="11.5">{escape(stage)}</text>')
+            for side in ((x, x + w) if si not in (0, len(stages) - 1) else ((x + w,) if si == 0 else (x,))):
+                body.append(f'<circle cx="{side:.1f}" cy="{port_y}" r="3" fill="{t["mu"]}"/>')
+            for j, (job, tls) in enumerate(jobs):
+                start, opened, emits, done = plan[si][j]
+                jx = x + PAD if len(jobs) > 1 else x
+                jy = TOP + PAD + j * PITCH if len(jobs) > 1 else TOP + PAD
+                n = f"{si}_{j}"
+                css.append(step(f"wfb{n}", [(0, f"stroke:{t['border']}"), (start, f"stroke:{t['ac']}"), (done, f"stroke:{t['border']}")]))
+                css.append(step(f"wfq{n}", [(0, "opacity:1"), (start, "opacity:0"), (reset, "opacity:1")]))
+                css.append(step(f"wfr{n}", [(0, "opacity:0"), (start, "opacity:1"), (done, "opacity:0")]))
+                css.append(step(f"wfd{n}", [(0, "opacity:0"), (done, "opacity:1"), (reset, "opacity:0")]))
+                ix, iy = jx + 14, jy + JH / 2
+                body.append(f'<rect x="{jx:.1f}" y="{jy}" width="{JW}" height="{JH}" rx="6" fill="{t["card"]}" {stepped(f"wfb{n}")}/>'
+                            f'<circle cx="{ix:.1f}" cy="{iy}" r="6" fill="none" stroke="{t["mu"]}" stroke-width="1.5" '
+                            f'stroke-dasharray="2.5 2.2" {stepped(f"wfq{n}")}/>'
+                            f'<g {stepped(f"wfr{n}")}><circle cx="{ix:.1f}" cy="{iy}" r="6" fill="none" stroke="{t["soft"]}" stroke-width="2"/>'
+                            f'<circle class="wfs" cx="{ix:.1f}" cy="{iy}" r="6" fill="none" stroke="{t["ac"]}" stroke-width="2" '
+                            f'stroke-linecap="round" stroke-dasharray="9.4 28.3"/></g>'
+                            f'<g {stepped(f"wfd{n}")}><circle cx="{ix:.1f}" cy="{iy}" r="6.5" fill="{t["ac"]}"/>'
+                            f'<path d="M{ix - 3:.1f} {iy}l2 2.2 4-4.4" fill="none" stroke="{t["card"]}" stroke-width="1.6" '
+                            f'stroke-linecap="round" stroke-linejoin="round"/></g>'
+                            f'<text x="{jx + 27:.1f}" y="{jy + 20}" class="fg" font-size="11.5">{escape(job)}</text>')
+                # the job opens on its tools while it runs: below the box, else above, else beside it,
+                # always inside the graph area
+                pw = max(JW, 40 + max(len(tl) for tl in tls) * CW)
+                ph = len(tls) * ROW + 10
+                lo, hi = TOP - 18, graph_b + 10
+                if jy + JH - 2 + ph <= hi:
+                    px, py, origin = min(jx, W - 12 - pw), jy + JH - 2, "top"
+                elif jy + 2 - ph >= lo:
+                    px, py, origin = min(jx, W - 12 - pw), jy + 2 - ph, "bottom"
+                else:
+                    right = jx + JW + 6 + pw <= W - 12
+                    px = jx + JW + 6 if right else jx - 6 - pw
+                    py, origin = min(max(jy - 6, lo), hi - ph), "left" if right else "right"
+                a, b, fade = pct(opened), pct(done), .25 / cyc * 100
+                axis = "X" if origin in ("left", "right") else "Y"
+                css.append(k.kf(f"wfo{n}", [(0, f"opacity:0;transform:scale{axis}(.2)"), (a, f"opacity:0;transform:scale{axis}(.2)"),
+                                            (a + fade, f"opacity:1;transform:scale{axis}(1)"), (b - fade, f"opacity:1;transform:scale{axis}(1)"),
+                                            (b, f"opacity:0;transform:scale{axis}(.2)"), (100, f"opacity:0;transform:scale{axis}(.2)")]))
+                rows = "".join(f'<text x="{px + 34:.1f}" y="{py + 21 + r * ROW}" class="fg" font-size="11.5">{escape(tl)}</text>'
+                               for r, tl in enumerate(tls))
+                over.append(f'<g style="transform-box:fill-box;transform-origin:{origin};'
+                            f'animation:wfo{n} {cyc:.2f}s {EASE_RE} infinite">'
+                            f'<rect x="{px:.1f}" y="{py}" width="{pw:.1f}" height="{ph}" rx="6" fill="{t["card"]}" stroke="{t["ac"]}"/>'
+                            f'{rows}</g>')
+                # each logo: hidden -> in its panel row -> pushed in the queue -> dequeued at the end
+                for r, tl in enumerate(tls):
+                    qx, qy = slots[tl]
+                    rx, ry, sc = px + 9, py + 8 + r * ROW, ICON / QI
+                    at = lambda x_, y_, s_=1.0: f"transform:translate({x_:.1f}px,{y_:.1f}px) scale({s_:.3f})"
+                    e0, d0 = emits[r], drain[tl]
+                    nm = f"wfl{n}_{r}"
+                    css.append(k.kf(nm, [(0, f"opacity:0;{at(rx, ry, sc)}"), (pct(opened + .2), f"opacity:0;{at(rx, ry, sc)}"),
+                                         (pct(opened + .3), f"opacity:1;{at(rx, ry, sc)}"), (pct(e0), f"opacity:1;{at(rx, ry, sc)}"),
+                                         (pct(e0 + FLY), f"opacity:1;{at(qx, qy)}"), (pct(d0), f"opacity:1;{at(qx, qy)}"),
+                                         (pct(d0 + .3), f"opacity:0;{at(qx - 16, qy)}"), (100, f"opacity:0;{at(rx, ry, sc)}")]))
+                    fly.append(f'<g style="animation:{nm} {cyc:.2f}s {EASE_RE} infinite">{logo(tl, t, mode, QI)}</g>')
+        # the artifacts queue: one row per stage
+        body.append(f'<path d="M36 {sep_y}.5H{W - 36}" stroke="{t["border"]}"/>'
+                    f'<text x="36" y="{sep_y + 24}" class="fg" font-size="12" font-weight="700">artifacts</text>'
+                    f'<text x="{W - 36}" y="{sep_y + 24}" class="mu" font-size="11.5" text-anchor="end">{len(tools)} tools</text>')
+        for si, (stage, _) in enumerate(stages):
+            body.append(f'<text x="36" y="{q_top + si * QROW + 15}" class="mu" font-size="11.5">{escape(stage)}</text>')
+        body += [f'<rect x="{qx - 2.5:.1f}" y="{qy - 2.5}" width="{QI + 5}" height="{QI + 5}" rx="6" fill="{t["card"]}" '
+                 f'stroke="{t["border"]}" stroke-dasharray="3 2"/>'
+                 for qx, qy in slots.values()]
+        label = "stack: " + " → ".join(f"{s} ({'; '.join(j + ': ' + ', '.join(tl) for j, tl in jobs)})" for s, jobs in stages)
+        return k.svg(W, H, t, "".join(css), "".join(body + over + fly), label)
+    return build
+
+
 # ------------------------------------------------------------------ working on
 WORKING_ON = ("homelab", ["A k0s cluster on home machines that hosts my", "services and projects, managed through gitops."],
               ["k0s", "gitops", "pxe", "seaweedfs"])
@@ -1136,7 +1329,7 @@ def main() -> None:
     k.write(OUT, "favorites", favorites)
     for slug, name, desc, lang, motif in PROJECTS:
         k.write(OUT, f"project-{slug}", k.project(name, desc, lang, motif))
-    k.write(OUT, "stack", k.stack(STACK))
+    k.write(OUT, "stack", workflow(PIPELINE))
     k.write(OUT, "working-homelab", homelab_card(*WORKING_ON))
     data = fetch()
     k.write(OUT, "header", header(data))

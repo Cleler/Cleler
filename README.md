@@ -33,4 +33,4 @@
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="assets/title-stack-dark.svg"><img alt="stack" src="assets/title-stack-light.svg" width="100%"></picture>
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="assets/stack-dark.svg"><img alt="linux, git, docker, kubernetes, terraform, github actions, python, go, bash, javascript, html/css, mysql" src="assets/stack-light.svg" width="100%"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="assets/stack-dark.svg"><img alt="stack as a ci workflow: code (languages: Go, Python, TypeScript, JavaScript, Shell; frameworks: FastAPI, Gin, gRPC, React, NestJS, Tailwind CSS; databases: PostgreSQL, MySQL, SQLite; ML: PyTorch, scikit-learn, pandas, Jupyter) → versioning (Git, GitHub, GitLab) → CI/CD (GitHub Actions, GitLab CI) → deploy (Docker, Docker Compose, Dev Containers; Kubernetes, k0s; Terraform, PXE boot) → run (Linux, Alpine Linux; SeaweedFS)" src="assets/stack-light.svg" width="100%"></picture>
